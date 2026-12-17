@@ -128,7 +128,8 @@ public class OlafStorageKV implements OlafStorage {
 		resourceMap = env.openDbi(resourceName,DbiFlags.MDB_CREATE, DbiFlags.MDB_INTEGERKEY);
 		
 		storeQueue = new HashMap<>();
-		deleteQueue = new HashMap<>();
+		// Concurrent: delete workers on different threads add and remove their own entries.
+		deleteQueue = new java.util.concurrent.ConcurrentHashMap<Long,List<long[]>>();
 		queryQueue = new HashMap<>();
 	}
 
@@ -248,23 +249,15 @@ public class OlafStorageKV implements OlafStorage {
 	
 	public void addToDeleteQueue(long key, int val1, int val2) {
 		long[] data = {key,val1,val2};
-		long threadID = Thread.currentThread().getId();
-		if(!deleteQueue.containsKey(threadID))
-			deleteQueue.put(threadID, new ArrayList<long[]>());
-		deleteQueue.get(threadID).add(data);
+		deleteQueue.computeIfAbsent(Thread.currentThread().getId(), k -> new ArrayList<long[]>()).add(data);
 	}
 	
 	public void processDeleteQueue() {
-		if (storeQueue.isEmpty())
-			return;
+		// Panako 2.1 read the store queue here, so deletes removed nothing (fixed upstream in
+		// dc2968a). Take this thread's delete queue out of the map so it does not linger.
+		List<long[]> queue = deleteQueue.remove(Thread.currentThread().getId());
 		
-		long threadID = Thread.currentThread().getId();
-		if(!storeQueue.containsKey(threadID))
-			return;
-		
-		List<long[]> queue = storeQueue.get(threadID);
-		
-		if (queue.isEmpty())
+		if (queue == null || queue.isEmpty())
 			return;
 		
 		try (Txn<ByteBuffer> txn = env.txnWrite()) {
