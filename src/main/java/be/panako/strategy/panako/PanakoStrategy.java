@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.logging.Logger;
 
 import be.panako.strategy.QueryResult;
@@ -260,31 +261,61 @@ public class PanakoStrategy extends Strategy {
 		return (float) PitchConverter.absoluteCentToHertz(binInAbsCents);
 	}
 
-	private int mostCommonDeltaTforHitList(List<PanakoMatch> hitList) {
-		Map<Integer,Integer> countPerDiff = new HashMap<>();
-		hitList.forEach((hit)->{
-			int deltaT = hit.deltaT();
-			if(!countPerDiff.containsKey(deltaT))
-				countPerDiff.put(deltaT, 0);
-			countPerDiff.put(deltaT, countPerDiff.get(deltaT)+1);
-		});
-		
+	// Prefer the offset nearest zero on ties, then the smaller signed value.
+	static int mostCommonDeltaTforHitList(List<PanakoMatch> hitList) {
+		Map<Integer, Integer> counts = new HashMap<>();
 		int maxCount = 0;
-		int mostCommonDeltaT = 0;
-		for(Map.Entry<Integer,Integer> entry : countPerDiff.entrySet()) {
-			int count = entry.getValue();
-			if(count > maxCount) {
+		int mode = 0;
+		for (PanakoMatch hit : hitList) {
+			int delta = hit.deltaT();
+			int count = counts.merge(delta, 1, Integer::sum);
+			int distance = Long.compare(Math.abs((long) delta), Math.abs((long) mode));
+			if (count > maxCount || (count == maxCount && (distance < 0 || (distance == 0 && delta < mode)))) {
 				maxCount = count;
-				mostCommonDeltaT = entry.getKey();
+				mode = delta;
 			}
 		}
-		return mostCommonDeltaT;
+		return mode;
 	}
+
 	@Override
 	public void query(String query, int maxNumberOfResults, Set<Integer> avoid, QueryResultHandler handler) {
 		query(query,maxNumberOfResults,avoid,handler,0,MAX_TIME);
 	}
 
+	// Look up each hash once, preserving the time and frequency of every occurrence.
+	static Map<Integer, List<PanakoMatch>> queryHits(PanakoStorage db, List<PanakoFingerprint> prints,
+	                                               int queryRange, Set<Integer> avoid) {
+		Map<Long, List<PanakoFingerprint>> points = new HashMap<>();
+		for (PanakoFingerprint print : prints) {
+			long hash = print.hash();
+			List<PanakoFingerprint> occurrences = points.computeIfAbsent(hash, key -> new ArrayList<>(1));
+			if (occurrences.isEmpty()) db.addToQueryQueue(hash);
+			occurrences.add(print);
+		}
+
+		StopWatch w = new StopWatch();
+		Map<Long, List<PanakoHit>> matches = new HashMap<>();
+		db.processQueryQueue(matches, queryRange, avoid);
+		Map<Integer, List<PanakoMatch>> hitsPerIdentifier = new HashMap<>();
+		matches.forEach((hash, dbHits) -> {
+			for (PanakoFingerprint point : points.get(hash)) {
+				for (PanakoHit dbHit : dbHits) {
+					PanakoMatch hit = new PanakoMatch();
+					hit.identifier = dbHit.resourceID;
+					hit.matchTime = dbHit.t;
+					hit.originalHash = dbHit.originalHash;
+					hit.matchedNearHash = dbHit.matchedNearHash;
+					hit.queryTime = point.t1;
+					hit.queryF1 = point.f1;
+					hit.matchF1 = dbHit.f;
+					hitsPerIdentifier.computeIfAbsent(hit.identifier, id -> new ArrayList<>()).add(hit);
+				}
+			}
+		});
+		LOG.info(String.format("Query for %d prints, %d matches in %s", prints.size(), matches.size(), w.formattedToString()));
+		return hitsPerIdentifier;
+	}
 
 	private void query(String query, int maxNumberOfResults, Set<Integer> avoid, QueryResultHandler handler, double startTimeOffset,double numberOfSeconds ) {
 		
@@ -319,68 +350,25 @@ public class PanakoStrategy extends Strategy {
 	 */
 	void lookupFingerprintsLegacy(String queryPath, List<PanakoFingerprint> prints, int maxNumberOfResults, Set<Integer> avoid, QueryResultHandler handler) {
 		PanakoStorage db = getStorage();
-		
-		Map<Long,PanakoFingerprint> printMap = new HashMap<>();
-		
-		//query
-		for(PanakoFingerprint print : prints) {
-			long hash = print.hash();
-			db.addToQueryQueue(hash);
-			printMap.put(hash, print);
-		}
-		
-		//fingerprint hash to info
-		Map<Long,List<PanakoHit>> matchAccumulator = new HashMap<>();
-		
-		StopWatch w = new StopWatch();
 		int queryRange = Config.getInt(Key.PANAKO_QUERY_RANGE);
-		db.processQueryQueue(matchAccumulator,queryRange , avoid);
-		
-
-		 HashMap<Integer,List<PanakoMatch>> hitsPerIdentifer = new HashMap<>();
-		 
-		 final List<QueryResult> queryResults = new ArrayList<>();
-
-		 matchAccumulator.forEach((fingerprintHash, dbHits) -> {
-
-			 dbHits.forEach((dbHit)->{
-				//long matchingHash  = data[0];
-				 int identifier = dbHit.resourceID;
-				 int matchTime = dbHit.t;
-				 if(!hitsPerIdentifer.containsKey(identifier)){
-					hitsPerIdentifer.put(identifier, new ArrayList<PanakoMatch>());
-				 }
-				 PanakoMatch hit = new PanakoMatch();
-				 hit.identifier = identifier;
-				 hit.matchTime = matchTime;
-				 hit.originalHash = dbHit.originalHash;
-				 hit.matchedNearHash = dbHit.matchedNearHash;
-				 hit.queryTime = printMap.get(fingerprintHash).t1;
-				 
-				 hit.queryF1 = printMap.get(fingerprintHash).f1;
-				 hit.matchF1 = dbHit.f;
-				 
-				 hitsPerIdentifer.get(identifier).add(hit);
-			 });
-		 });
-
-		 LOG.info(String.format("Query for %d prints, %d matches in %s \n", printMap.size(),matchAccumulator.size(), w.formattedToString()));
+		Map<Integer, List<PanakoMatch>> hitsPerIdentifier = queryHits(db, prints, queryRange, avoid);
+		final List<QueryResult> queryResults = new ArrayList<>();
 
 		 int minimumUnfilteredHits = Config.getInt(Key.PANAKO_MIN_HITS_UNFILTERED);
 		 int minimumFilteredHits = Config.getInt(Key.PANAKO_MIN_HITS_FILTERED);
 		 
 		 List<Integer> matchesToDelete = new ArrayList<>();
-		 hitsPerIdentifer.forEach((identifier, hitlist) -> {
+		 hitsPerIdentifier.forEach((identifier, hitlist) -> {
 			 if(hitlist.size() < minimumUnfilteredHits) {
 				 matchesToDelete.add(identifier);
 			 }
 		 });
 		 
 		 matchesToDelete.forEach( identifier ->{
-			 hitsPerIdentifer.remove(identifier);
+			 hitsPerIdentifier.remove(identifier);
 		 });
 		 
-		 hitsPerIdentifer.forEach((identifier, hitlist) -> {
+		 hitsPerIdentifier.forEach((identifier, hitlist) -> {
 			 
 			 //sort by query time
 			 Collections.sort(hitlist, (Comparator<? super PanakoMatch>) (PanakoMatch a, PanakoMatch b) -> Integer.valueOf(a.queryTime).compareTo(Integer.valueOf(b.queryTime)));
@@ -392,7 +380,7 @@ public class PanakoStrategy extends Strategy {
 			 List<PanakoMatch> firstHits = hitlist.subList(0, partListLength);
 			 List<PanakoMatch> lastHits  = hitlist.subList(hitlist.size() - partListLength, hitlist.size());
 			 
-			//find the first x1 where delta t is equals to the median delta t
+			// First hit with the most common offset.
 			 float y1 = mostCommonDeltaTforHitList(firstHits);
 			 float x1 = 0;
 			 float frequencyFactor = 0;
@@ -406,7 +394,7 @@ public class PanakoStrategy extends Strategy {
 				 }
 			 }
 
-			//find the first x2 where delta t is equals to the median delta t
+			// Last hit with the most common offset.
 			 float y2 = mostCommonDeltaTforHitList(lastHits);
 			 float x2 = 0;
 			 for(int i = lastHits.size() - 1 ; i >= 0 ; i--) {
@@ -470,24 +458,13 @@ public class PanakoStrategy extends Strategy {
 						 if(metadata != null )
 							 refPath = metadata.path;
 						 
-						 //Construct a histogram with the number of matches for each second
-						 //Ideally there is a more or less equal number of matches each second
-						 // note that the last second might not be a full second
-						 TreeMap<Integer,Integer> matchesPerSecondHistogram = new TreeMap<>();
-						 for(PanakoMatch hit : filteredHits) {
-							 //if(hit.identifier!= FileUtils.getIdentifier(queryPath))
-								 //System.out.printf("%d %d %d %d %d\n", hit.identifier, hit.matchTime, hit.queryTime, hit.originalHash, hit.matchedNearHash);
-							 float offsetInSec = blocksToSeconds(hit.matchTime) - refStart;
-							 int secondBin = (int) offsetInSec;
-							 if(!matchesPerSecondHistogram.containsKey(secondBin))
-								 matchesPerSecondHistogram.put(secondBin, 0);
-							 matchesPerSecondHistogram.put(secondBin, matchesPerSecondHistogram.get(secondBin)+1);
+						 // Include both endpoints, even when the last hit falls on an exact second.
+						 TreeSet<Integer> seconds = new TreeSet<>();
+						 for (PanakoMatch hit : filteredHits) {
+							 seconds.add((int) (blocksToSeconds(hit.matchTime) - refStart));
 						 }
-						
-						 //number of seconds bins
-						 float numberOfMatchingSeconds = (float) Math.ceil(refStop - refStart);
-						 float emptySeconds = numberOfMatchingSeconds - matchesPerSecondHistogram.size();
-						 float percentOfSecondsWithMatches = 1 - (emptySeconds / numberOfMatchingSeconds);
+						 int span = seconds.last() - seconds.first() + 1;
+						 float percentOfSecondsWithMatches = seconds.size() / (float) span;
 
 						 if(percentOfSecondsWithMatches >= Config.getFloat(Key.PANAKO_MIN_SEC_WITH_MATCH)){
 						 	QueryResult r = new QueryResult(queryPath,queryStart, queryStop, refPath, "" + identifier, refStart, refStop,  score, timeFactor, frequencyFactor,percentOfSecondsWithMatches);
@@ -568,20 +545,21 @@ public class PanakoStrategy extends Strategy {
 	}
 
 	/** Same as {@link #mostCommonDeltaTforHitList} over hits {@code [from, to)} of a buffer. */
-	private static int mostCommonDeltaT(HitBuffer hits, int from, int to) {
-		Map<Integer,Integer> countPerDiff = new HashMap<>();
-		for (int i = from; i < to; i++) {
-			countPerDiff.merge(hits.deltaT(i), 1, Integer::sum);
-		}
+	static int mostCommonDeltaT(HitBuffer hits, int from, int to) {
+		// Prefer the offset nearest zero on ties, then the smaller signed value.
+		Map<Integer,Integer> counts = new HashMap<>();
 		int maxCount = 0;
-		int mostCommonDeltaT = 0;
-		for (Map.Entry<Integer,Integer> entry : countPerDiff.entrySet()) {
-			if (entry.getValue() > maxCount) {
-				maxCount = entry.getValue();
-				mostCommonDeltaT = entry.getKey();
+		int mode = 0;
+		for (int i = from; i < to; i++) {
+			int delta = hits.deltaT(i);
+			int count = counts.merge(delta, 1, Integer::sum);
+			int distance = Long.compare(Math.abs((long) delta), Math.abs((long) mode));
+			if (count > maxCount || (count == maxCount && (distance < 0 || (distance == 0 && delta < mode)))) {
+				maxCount = count;
+				mode = delta;
 			}
 		}
-		return mostCommonDeltaT;
+		return mode;
 	}
 
 	/**
@@ -595,11 +573,14 @@ public class PanakoStrategy extends Strategy {
 	protected void lookupFingerprints(String queryPath, List<PanakoFingerprint> prints, int maxNumberOfResults, Set<Integer> avoid, QueryResultHandler handler) {
 		PanakoStorage db = getStorage();
 
-		Map<Long,PanakoFingerprint> printMap = new HashMap<>();
+		// A hash can occur at several query times (a chorus, a repeated jingle). Look each hash up
+		// once and pair every database hit with every occurrence, as queryHits does upstream.
+		Map<Long,List<PanakoFingerprint>> occurrencesPerHash = new HashMap<>();
 		for(PanakoFingerprint print : prints) {
 			long hash = print.hash();
-			db.addToQueryQueue(hash);
-			printMap.put(hash, print);
+			List<PanakoFingerprint> occurrences = occurrencesPerHash.computeIfAbsent(hash, k -> new ArrayList<>(1));
+			if (occurrences.isEmpty()) db.addToQueryQueue(hash);
+			occurrences.add(print);
 		}
 
 		StopWatch w = new StopWatch();
@@ -607,20 +588,23 @@ public class PanakoStrategy extends Strategy {
 
 		final Map<Integer,HitBuffer> hitsPerIdentifier = new HashMap<>();
 		final long[] totalHits = {0};
-		// Hits for one query hash arrive together, so cache its print instead of a map lookup per hit.
+		// Hits for one query hash arrive together, so cache its occurrences instead of a map lookup per hit.
 		final long[] lastHash = {0};
-		final PanakoFingerprint[] lastPrint = {null};
+		@SuppressWarnings("unchecked")
+		final List<PanakoFingerprint>[] lastOccurrences = new List[1];
 		db.processQueryQueue((originalHash, matchedNearHash, t, resourceID, f) -> {
-			if (lastPrint[0] == null || lastHash[0] != originalHash) {
+			if (lastOccurrences[0] == null || lastHash[0] != originalHash) {
 				lastHash[0] = originalHash;
-				lastPrint[0] = printMap.get(originalHash);
+				lastOccurrences[0] = occurrencesPerHash.get(originalHash);
 			}
-			hitsPerIdentifier.computeIfAbsent(resourceID, k -> new HitBuffer())
-				.add(lastPrint[0].t1, t, lastPrint[0].f1, f);
-			totalHits[0]++;
+			HitBuffer buffer = hitsPerIdentifier.computeIfAbsent(resourceID, k -> new HitBuffer());
+			for (PanakoFingerprint occurrence : lastOccurrences[0]) {
+				buffer.add(occurrence.t1, t, occurrence.f1, f);
+				totalHits[0]++;
+			}
 		}, queryRange, avoid);
 
-		LOG.info(String.format("Query for %d prints, %d hits over %d references in %s \n", printMap.size(), totalHits[0], hitsPerIdentifier.size(), w.formattedToString()));
+		LOG.info(String.format("Query for %d prints (%d distinct hashes), %d hits over %d references in %s \n", prints.size(), occurrencesPerHash.size(), totalHits[0], hitsPerIdentifier.size(), w.formattedToString()));
 
 		int minimumUnfilteredHits = Config.getInt(Key.PANAKO_MIN_HITS_UNFILTERED);
 		int minimumFilteredHits = Config.getInt(Key.PANAKO_MIN_HITS_FILTERED);
@@ -705,14 +689,18 @@ public class PanakoStrategy extends Strategy {
 			float refStop = blocksToSeconds(hits.matchTime[last]);
 
 			//count the seconds of the reference that hold at least one aligned hit
+			// over the span between the first and last such second, both endpoints included (≤ 1)
 			java.util.Set<Integer> secondsWithMatches = new java.util.HashSet<>();
+			int firstSecond = Integer.MAX_VALUE;
+			int lastSecond = Integer.MIN_VALUE;
 			for (int k = 0; k < filtered; k++) {
-				float offsetInSec = blocksToSeconds(hits.matchTime[kept[k]]) - refStart;
-				secondsWithMatches.add((int) offsetInSec);
+				int second = (int) (blocksToSeconds(hits.matchTime[kept[k]]) - refStart);
+				secondsWithMatches.add(second);
+				firstSecond = Math.min(firstSecond, second);
+				lastSecond = Math.max(lastSecond, second);
 			}
-			float numberOfMatchingSeconds = (float) Math.ceil(refStop - refStart);
-			float emptySeconds = numberOfMatchingSeconds - secondsWithMatches.size();
-			float percentOfSecondsWithMatches = 1 - (emptySeconds / numberOfMatchingSeconds);
+			int span = lastSecond - firstSecond + 1;
+			float percentOfSecondsWithMatches = secondsWithMatches.size() / (float) span;
 
 			if (percentOfSecondsWithMatches >= minSecWithMatch) {
 				PanakoResourceMetadata metadata = db.getMetadata((long) identifier);
