@@ -126,7 +126,8 @@ public class PanakoStorageKV implements PanakoStorage{
 		resourceMap = env.openDbi(resourceName,DbiFlags.MDB_CREATE, DbiFlags.MDB_INTEGERKEY);
 		
 		storeQueue = new HashMap<Long,List<long[]>>();
-		deleteQueue = new HashMap<Long,List<long[]>>();
+		// Concurrent: delete workers on different threads add and remove their own entries.
+		deleteQueue = new java.util.concurrent.ConcurrentHashMap<Long,List<long[]>>();
 		// Concurrent: lookups on different threads add and remove their own entries at the same time.
 		queryQueue = new java.util.concurrent.ConcurrentHashMap<Long,List<Long>>();
 	}
@@ -231,24 +232,16 @@ public class PanakoStorageKV implements PanakoStorage{
 	@Override
 	public void addToDeleteQueue(long fingerprintHash, int resourceIdentifier, int t1,int f1) {
 		long[] data = {fingerprintHash,resourceIdentifier,t1,f1};
-		long threadID = Thread.currentThread().getId();
-		if(!deleteQueue.containsKey(threadID))
-			deleteQueue.put(threadID, new ArrayList<long[]>());
-		deleteQueue.get(threadID).add(data);
+		deleteQueue.computeIfAbsent(Thread.currentThread().getId(), k -> new ArrayList<long[]>()).add(data);
 	}
 
 	@Override
 	public void processDeleteQueue() {
-		if (storeQueue.isEmpty())
-			return;
+		// Panako 2.1 read the store queue here, so deletes removed nothing (fixed upstream in
+		// dc2968a). Take this thread's delete queue out of the map so it does not linger.
+		List<long[]> queue = deleteQueue.remove(Thread.currentThread().getId());
 		
-		long threadID = Thread.currentThread().getId();
-		if(!storeQueue.containsKey(threadID))
-			return;
-		
-		List<long[]> queue = storeQueue.get(threadID);
-		
-		if (queue.isEmpty())
+		if (queue == null || queue.isEmpty())
 			return;
 		
 		try (Txn<ByteBuffer> txn = env.txnWrite()) {
