@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 
 public class TestData {
 
-    private static final String DATASET_URL = "https://panako.be/releases/Panako-test-dataset/";
+    private static final String DATASET_URL = "https://0110.be/releases/Panako/Panako-test-dataset/";
 
     public static List<File> referenceFiles(){
         String[] references = {"1051039.mp3" ,
